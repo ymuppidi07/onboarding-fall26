@@ -1,6 +1,7 @@
 import jax
 import jax.numpy as jnp
 
+
 def pd_torques(
     q: jax.Array,
     qd: jax.Array,
