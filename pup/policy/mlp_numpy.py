@@ -1,15 +1,4 @@
-"""Run a trained Brax policy with numpy alone -- no JAX, no GPU, no jit.
-
-This is what the ROS 2 node imports. It must reproduce Brax's evaluation-time
-inference exactly:
-
-1. normalize:  ``x = (obs - obs_mean) / obs_std``
-2. hidden layers: ``x = swish(x @ kernel_i + bias_i)`` where ``swish(x) = x *
-   sigmoid(x)``
-3. output layer (linear): ``logits = x @ kernel_last + bias_last``, shape (24,)
-4. deterministic action: ``tanh(logits[:12])`` -- the second half is the
-   Gaussian standard deviation and is unused at evaluation time.
-"""
+"""Run an exported Brax policy using NumPy."""
 
 from __future__ import annotations
 
@@ -19,36 +8,80 @@ import numpy as np
 
 
 def swish(x: np.ndarray) -> np.ndarray:
-    """Return x * sigmoid(x), the activation Brax's MLPs use by default."""
+    """Apply the activation function used by the hidden layers."""
     return x / (1.0 + np.exp(-x))
 
 
 class NumpyPolicy:
-    """A frozen Brax MLP policy evaluated in pure numpy."""
+    """Load saved network parameters and calculate joint actions."""
 
     def __init__(self, archive: dict) -> None:
-        """Build from the dict of arrays produced by ``pup.train.export``."""
-        # ===== TODO(student): Unpack the archive into layers and metadata =====
-        raise NotImplementedError(
-            "Stage 4: Unpack the archive into layers and metadata. See docs/04_training_with_brax.md")
-        # ===== end TODO =====
+        """Read network layers, normalization values, and metadata."""
+        self.obs_mean = np.asarray(archive["obs_mean"])
+        self.obs_std = np.asarray(archive["obs_std"])
+
+        self.n_layers = int(archive["n_layers"])
+        self.obs_size = int(archive["obs_size"])
+        self.action_size = int(archive["action_size"])
+
+        self.action_scale = float(archive["action_scale"])
+        self.default_pose = np.asarray(archive["default_pose"])
+
+        self.hidden_activation = str(
+            archive["hidden_activation"].item()
+        )
+        self.obs_layout = str(archive["obs_layout"].item())
+
+        self.kernels = [
+            np.asarray(archive[f"kernel_{index}"])
+            for index in range(self.n_layers)
+        ]
+
+        self.biases = [
+            np.asarray(archive[f"bias_{index}"])
+            for index in range(self.n_layers)
+        ]
 
     @classmethod
     def load(cls, path: str | Path) -> "NumpyPolicy":
-        """Load a policy exported by ``pup.train.export.export_policy``."""
+        """Load an exported policy from an .npz file."""
         with np.load(Path(path), allow_pickle=False) as archive:
-            return cls({key: archive[key] for key in archive.files})
+            arrays = {
+                key: archive[key]
+                for key in archive.files
+            }
+
+        return cls(arrays)
 
     def __call__(self, obs: np.ndarray) -> np.ndarray:
-        """Map a (45,) observation to a (12,) action in [-1, 1], unitless."""
-        # ===== TODO(student): Normalize, run the MLP, and squash with tanh =====
-        raise NotImplementedError(
-            "Stage 4: Normalize, run the MLP, and squash with tanh. See docs/04_training_with_brax.md")
-        # ===== end TODO =====
+        """Convert one observation into 12 actions."""
+        obs = np.asarray(obs)
+
+        if obs.shape != (self.obs_size,):
+            raise ValueError(
+                f"Expected observation shape ({self.obs_size},), "
+                f"received {obs.shape}."
+            )
+
+        # Rescale observations using the training statistics.
+        x = (obs - self.obs_mean) / self.obs_std
+
+        # Pass through each hidden layer.
+        for index in range(self.n_layers - 1):
+            x = swish(
+                x @ self.kernels[index] + self.biases[index]
+            )
+
+        # Calculate the final layer without a hidden activation.
+        logits = (
+            x @ self.kernels[-1] + self.biases[-1]
+        )
+
+        # Use the action means for deterministic control.
+        return np.tanh(logits[:self.action_size])
 
     def joint_targets(self, obs: np.ndarray) -> np.ndarray:
-        """Map a (45,) observation to (12,) joint position targets in rad."""
-        # ===== TODO(student): Convert the action into absolute joint targets =====
-        raise NotImplementedError(
-            "Stage 4: Convert the action into absolute joint targets. See docs/04_training_with_brax.md")
-        # ===== end TODO =====
+        """Convert actions into target joint angles in radians."""
+        action = self(obs)
+
+        return self.default_pose + self.action_scale * action
